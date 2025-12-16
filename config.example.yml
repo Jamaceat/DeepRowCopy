@@ -1,0 +1,46 @@
+# CopyRowDeep Configuration
+
+# Database connection settings
+database:
+  host: localhost
+  port: 5432
+  user: postgres
+  password: postgres
+  database: mydb
+  ssl_mode: disable
+  max_connections: 25
+  max_idle_conns: 10
+
+# Target row to copy
+target:
+  schema: public
+  table: users
+  where_clause: "id = 123"  # The row you want to copy deeply
+
+# Output settings
+output:
+  file_path: output.sql
+  include_create_table: false  # Include CREATE TABLE statements
+  include_sequences: false     # Include sequence adjustments
+
+# Performance tuning
+performance:
+  enable_concurrency: true      # Use concurrent workers
+  enable_metadata_cache: true   # Cache table metadata
+  workers: 10                   # Number of concurrent workers
+  buffer_size: 100              # Channel buffer size
+  max_rows: 0                   # Max total rows (0 = unlimited)
+  timeout_seconds: 300          # Operation timeout (0 = no timeout)
+
+# Limits for related rows (how many rows to fetch from each referenced table)
+# Format: "schema.table" or just "table": max_rows
+# Default: 1 row per foreign key relationship
+# Use -1 for UNLIMITED (take all rows)
+# Use 0 to SKIP a table entirely
+# Use positive number for specific limit
+limits:
+  # Examples:
+  # public.orders: 5          # Take up to 5 orders per user
+  # order_items: -1           # Take ALL order_items (unlimited)
+  # comments: 3               # Take up to 3 comments
+  # audit_logs: 0             # Skip audit_logs entirely
