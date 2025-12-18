@@ -107,13 +107,40 @@ func (g *Generator) Generate(rows []*models.RowData) (string, error) {
 	}
 
 	// Sort rows within each table by level (higher = more independent = insert first)
-	// Sort rows within each table by level (DESC - higher = more independent)
+	// Sort rows within each table, handling self-references
 	for _, tableKey := range tableOrder {
 		tableRows := tableGroups[tableKey]
-		sort.Slice(tableRows, func(i, j int) bool {
-			return tableRows[i].Level > tableRows[j].Level
-		})
-		tableGroups[tableKey] = tableRows
+
+		// Get table info to check for self-referencing FKs
+		parts := strings.Split(tableKey, ".")
+		if len(parts) != 2 {
+			continue
+		}
+		schema, table := parts[0], parts[1]
+
+		fks, err := g.client.GetForeignKeys(schema, table)
+		hasSelfFK := false
+		var selfFKColumns []string
+
+		if err == nil {
+			for _, fk := range fks {
+				if fk.TargetSchema == schema && fk.TargetTable == table {
+					hasSelfFK = true
+					selfFKColumns = append(selfFKColumns, fk.SourceColumn)
+				}
+			}
+		}
+
+		if hasSelfFK && len(selfFKColumns) > 0 {
+			// Topological sort for self-referencing rows
+			tableGroups[tableKey] = g.sortRowsWithSelfReference(tableRows, selfFKColumns[0])
+		} else {
+			// Simple sort by level
+			sort.Slice(tableRows, func(i, j int) bool {
+				return tableRows[i].Level > tableRows[j].Level
+			})
+			tableGroups[tableKey] = tableRows
+		}
 	}
 
 	// Generate CREATE TABLE statements if requested
@@ -293,4 +320,94 @@ func (g *Generator) formatSQLValue(val interface{}, dataType string) string {
 		escaped := strings.ReplaceAll(str, "'", "''")
 		return fmt.Sprintf("'%s'", escaped)
 	}
+}
+
+// sortRowsWithSelfReference sorts rows within a table that has self-referencing FKs
+// Ensures parent rows (NULL or already processed) are inserted before children
+func (g *Generator) sortRowsWithSelfReference(rows []*models.RowData, fkColumn string) []*models.RowData {
+	if len(rows) == 0 {
+		return rows
+	}
+
+	// Build map of PK values for quick lookup
+	pkValues := make(map[interface{}]bool)
+	for _, row := range rows {
+		for _, pkVal := range row.PrimaryKeys {
+			pkValues[pkVal] = true
+		}
+	}
+
+	var result []*models.RowData
+	inserted := make(map[string]bool)
+
+	// Helper to check if row can be inserted
+	canInsert := func(row *models.RowData) bool {
+		fkVal, hasFk := row.Data[fkColumn]
+		if !hasFk || fkVal == nil {
+			// No FK or NULL FK - can insert
+			return true
+		}
+
+		// Check if the referenced row is already inserted or doesn't exist in our set
+		if !pkValues[fkVal] {
+			// FK points outside our set - safe to insert
+			return true
+		}
+
+		// Check if referenced row is already in result
+		for _, inserted := range result {
+			for _, pkVal := range inserted.PrimaryKeys {
+				if pkVal == fkVal {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// Keep trying to insert rows until all are inserted
+	maxIterations := len(rows) * len(rows) // Prevent infinite loop
+	iteration := 0
+
+	for len(result) < len(rows) && iteration < maxIterations {
+		iteration++
+		madeProgress := false
+
+		for _, row := range rows {
+			rowKey := g.getRowKey(row)
+			if inserted[rowKey] {
+				continue
+			}
+
+			if canInsert(row) {
+				result = append(result, row)
+				inserted[rowKey] = true
+				madeProgress = true
+			}
+		}
+
+		if !madeProgress {
+			// Circular dependency or unable to resolve - add remaining by level
+			for _, row := range rows {
+				rowKey := g.getRowKey(row)
+				if !inserted[rowKey] {
+					result = append(result, row)
+					inserted[rowKey] = true
+				}
+			}
+			break
+		}
+	}
+
+	return result
+}
+
+// getRowKey generates unique key for a row
+func (g *Generator) getRowKey(row *models.RowData) string {
+	var keyParts []string
+	keyParts = append(keyParts, row.Schema, row.Table)
+	for k, v := range row.PrimaryKeys {
+		keyParts = append(keyParts, fmt.Sprintf("%s=%v", k, v))
+	}
+	return strings.Join(keyParts, "|")
 }
