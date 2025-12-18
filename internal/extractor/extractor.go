@@ -22,10 +22,16 @@ type workItem struct {
 
 // Extractor handles deep extraction of rows with their dependencies
 type Extractor struct {
-	client  *database.Client
-	workers int
-	maxRows int
-	limits  models.LimitsConfig
+	client      *database.Client
+	workers     int
+	maxRows     int
+	limits      models.LimitsConfig
+	minimalMode bool // If true, only follow outgoing FKs (no incoming)
+
+	// Target tracking for minimal mode
+	targetSchema  string
+	targetTable   string
+	targetRowKeys map[string]bool // Keys of original WHERE rows
 
 	// Progress tracking
 	progressChan    chan models.Progress
@@ -77,6 +83,11 @@ func (e *Extractor) SetLimits(limits models.LimitsConfig) {
 // SetLogFunc sets the verbose logging function
 func (e *Extractor) SetLogFunc(logFunc func(string, ...interface{})) {
 	e.logFunc = logFunc
+}
+
+// SetMinimalMode enables or disables minimal mode (only outgoing FKs)
+func (e *Extractor) SetMinimalMode(enabled bool) {
+	e.minimalMode = enabled
 }
 
 // log calls the log function if it's set
@@ -138,18 +149,21 @@ func (e *Extractor) AnalyzeExtractionPlan(schema, table, whereClause string) (*m
 		}
 
 		// Get referencing foreign keys (tables that reference this one)
-		refFks, err := e.client.GetReferencingForeignKeys(s, t)
-		if err != nil {
-			return err
-		}
-
-		if len(refFks) > 0 {
-			e.log("    ← Found %d incoming FK(s) (dependents)", len(refFks))
-		}
-		for _, fk := range refFks {
-			e.log("      FK: %s.%s ← %s.%s", fk.TargetSchema, fk.TargetTable, fk.SourceSchema, fk.SourceTable)
-			if err := analyze(fk.SourceSchema, fk.SourceTable, level+1); err != nil {
+		// Skip in minimal mode (only follow outgoing FKs)
+		if !e.minimalMode {
+			refFks, err := e.client.GetReferencingForeignKeys(s, t)
+			if err != nil {
 				return err
+			}
+
+			if len(refFks) > 0 {
+				e.log("    ← Found %d incoming FK(s) (dependents)", len(refFks))
+			}
+			for _, fk := range refFks {
+				e.log("      FK: %s.%s ← %s.%s", fk.TargetSchema, fk.TargetTable, fk.SourceSchema, fk.SourceTable)
+				if err := analyze(fk.SourceSchema, fk.SourceTable, level+1); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -186,6 +200,11 @@ func (e *Extractor) ExtractWithContext(ctx context.Context, schema, table, where
 	if err != nil {
 		return nil, err
 	}
+
+	// Store target table info for minimal mode
+	e.targetSchema = schema
+	e.targetTable = table
+	e.targetRowKeys = make(map[string]bool)
 
 	// Create work queue and result collector with large buffers
 	workChan := make(chan workItem, 100000) // Very large buffer
@@ -277,6 +296,10 @@ func (e *Extractor) ExtractWithContext(ctx context.Context, schema, table, where
 
 		// Add to results
 		resultChan <- rowData
+
+		// Store original target row keys for minimal mode
+		targetKey := e.makeRowKey(schema, table, pks)
+		e.targetRowKeys[targetKey] = true
 
 		// Mark as extracted
 		rowKey := e.getRowKey(rowData)
@@ -437,49 +460,52 @@ func (e *Extractor) processWork(ctx context.Context, work workItem, workChan cha
 	}
 
 	// Get referencing foreign keys (tables that reference this table)
-	refFks, err := e.client.GetReferencingForeignKeys(work.schema, work.table)
-	if err != nil {
-		return err
-	}
-
-	// Process referencing tables (tables that point to this one)
-	for _, fk := range refFks {
-		// Get limit for referencing table
-		refLimit := e.getTableLimit(fk.SourceSchema, fk.SourceTable)
-		if refLimit == 0 {
-			e.log("    Skipping %s.%s (limit=0)", fk.SourceSchema, fk.SourceTable)
-			continue
-		}
-
-		refTableInfo, err := e.client.GetTableInfo(fk.SourceSchema, fk.SourceTable)
+	// Skip in minimal mode (only follow outgoing FKs)
+	if !e.minimalMode {
+		refFks, err := e.client.GetReferencingForeignKeys(work.schema, work.table)
 		if err != nil {
-			e.log("    Error getting table info for %s.%s: %v", fk.SourceSchema, fk.SourceTable, err)
-			continue
+			return err
 		}
 
-		// Process each row from current table to find referencing rows
-		for _, row := range rows {
-			if val, ok := row[fk.TargetColumn]; ok && val != nil {
-				// Build where clause: fk.SourceColumn = val
-				refWhereClause := fmt.Sprintf("%s = %v", fk.SourceColumn, e.formatValue(val))
+		// Process referencing tables (tables that point to this one)
+		for _, fk := range refFks {
+			// Get limit for referencing table
+			refLimit := e.getTableLimit(fk.SourceSchema, fk.SourceTable)
+			if refLimit == 0 {
+				e.log("    Skipping %s.%s (limit=0)", fk.SourceSchema, fk.SourceTable)
+				continue
+			}
 
-				refRows, err := e.client.QueryRows(fk.SourceSchema, fk.SourceTable, refWhereClause, refLimit)
-				if err != nil {
-					e.log("    Error querying %s.%s: %v", fk.SourceSchema, fk.SourceTable, err)
-					continue
-				}
+			refTableInfo, err := e.client.GetTableInfo(fk.SourceSchema, fk.SourceTable)
+			if err != nil {
+				e.log("    Error getting table info for %s.%s: %v", fk.SourceSchema, fk.SourceTable, err)
+				continue
+			}
 
-				e.log("    Found %d referencing row(s) in %s.%s", len(refRows), fk.SourceSchema, fk.SourceTable)
+			// Process each row from current table to find referencing rows
+			for _, row := range rows {
+				if val, ok := row[fk.TargetColumn]; ok && val != nil {
+					// Build where clause: fk.SourceColumn = val
+					refWhereClause := fmt.Sprintf("%s = %v", fk.SourceColumn, e.formatValue(val))
 
-				for _, refRow := range refRows {
-					// Try to add, but ignore if channels are closed (context still active)
-					if !e.addRowIfNew(ctx, fk.SourceSchema, fk.SourceTable, refTableInfo, refRow, work.level+1, workChan, resultChan, pendingWork) {
-						// Only return error if context is actually done
-						select {
-						case <-ctx.Done():
-							return ctx.Err()
-						default:
-							// Channels might be closed but context is still active, continue
+					refRows, err := e.client.QueryRows(fk.SourceSchema, fk.SourceTable, refWhereClause, refLimit)
+					if err != nil {
+						e.log("    Error querying %s.%s: %v", fk.SourceSchema, fk.SourceTable, err)
+						continue
+					}
+
+					e.log("    Found %d referencing row(s) in %s.%s", len(refRows), fk.SourceSchema, fk.SourceTable)
+
+					for _, refRow := range refRows {
+						// Try to add, but ignore if channels are closed (context still active)
+						if !e.addRowIfNew(ctx, fk.SourceSchema, fk.SourceTable, refTableInfo, refRow, work.level+1, workChan, resultChan, pendingWork) {
+							// Only return error if context is actually done
+							select {
+							case <-ctx.Done():
+								return ctx.Err()
+							default:
+								// Channels might be closed but context is still active, continue
+							}
 						}
 					}
 				}
@@ -488,6 +514,15 @@ func (e *Extractor) processWork(ctx context.Context, work workItem, workChan cha
 	}
 
 	return nil
+}
+
+// makeRowKey creates a unique key for a row based on schema, table, and PKs
+func (e *Extractor) makeRowKey(schema, table string, pks map[string]interface{}) string {
+	key := fmt.Sprintf("%s.%s", schema, table)
+	for pkCol, pkVal := range pks {
+		key += fmt.Sprintf(":%s=%v", pkCol, pkVal)
+	}
+	return key
 }
 
 // getTableLimit returns the limit for a given table
@@ -569,6 +604,15 @@ func (e *Extractor) addRowIfNew(ctx context.Context, schema, table string, table
 	for _, pkCol := range tableInfo.PrimaryKeys {
 		if v, ok := row[pkCol]; ok {
 			pks[pkCol] = v
+		}
+	}
+
+	// In minimal mode, skip additional rows from target table
+	if e.minimalMode && schema == e.targetSchema && table == e.targetTable {
+		rowKey := e.makeRowKey(schema, table, pks)
+		if !e.targetRowKeys[rowKey] {
+			// This is not an original target row, skip it
+			return false
 		}
 	}
 

@@ -18,6 +18,7 @@ import (
 var (
 	verboseMode bool
 	skipPlan    bool
+	minimalMode bool
 )
 
 var copyCmd = &cobra.Command{
@@ -32,6 +33,7 @@ func init() {
 	copyCmd.Flags().BoolVar(&useWebUI, "web", false, "use web UI mode")
 	copyCmd.Flags().BoolVarP(&verboseMode, "verbose", "v", false, "enable verbose logging")
 	copyCmd.Flags().BoolVar(&skipPlan, "skip-plan", false, "skip the analysis and confirmation step")
+	copyCmd.Flags().BoolVarP(&minimalMode, "minimal", "m", false, "minimal context (no incoming FKs)")
 }
 
 // logVerbose prints message only if verbose mode is enabled
@@ -95,6 +97,12 @@ func runCopy(cmd *cobra.Command, args []string) error {
 
 	// Set limits configuration
 	ext.SetLimits(config.Limits)
+
+	// Set minimal mode if flag is set
+	if minimalMode {
+		ext.SetMinimalMode(true)
+		logVerbose("  - Minimal mode enabled (no incoming FKs)")
+	}
 
 	// Set verbose logging function
 	ext.SetLogFunc(logVerbose)

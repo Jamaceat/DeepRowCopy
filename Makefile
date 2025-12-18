@@ -25,6 +25,14 @@ run-verbose:
 # Alias for verbose
 v: run-verbose
 
+# Run with minimal mode (no incoming FKs)
+run-minimal:
+	@echo "🎯 Running $(BINARY_NAME) (minimal context - no incoming FKs)..."
+	go run main.go copy --minimal --skip-plan
+
+# Alias for minimal
+min: run-minimal
+
 # Show only the extraction plan
 plan:
 	@echo "📊 Showing extraction plan..."

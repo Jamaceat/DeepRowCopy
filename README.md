@@ -134,6 +134,10 @@ Ejecuta la extracción profunda de datos:
 
 # Modo verbose: muestra información detallada
 ./copyrowdeep copy -v
+
+# Modo minimal: solo sigue dependencias (no incoming FKs)
+./copyrowdeep copy --minimal
+./copyrowdeep copy -m
 ```
 
 **Variantes make:**
@@ -141,6 +145,27 @@ Ejecuta la extracción profunda de datos:
 ```bash
 make run    # Extracción rápida (omite plan, pide confirmación)
 make v      # Modo verbose (muestra plan + detalles de timing)
+make min    # Modo minimal (contexto mínimo - solo outgoing FKs)
+```
+
+#### Modo Minimal vs Modo Completo
+
+**Modo Completo (predeterminado):**
+- Sigue **bidireccional**: dependencias (outgoing FKs) + dependientes (incoming FKs)
+- Ejemplo: al extraer `usuarios id=9999`, también trae otros registros que referencian al mismo contenido
+- Ideal para: migraciones completas, desarrollo, pruebas con contexto amplio
+
+**Modo Minimal (`--minimal` o `-m`):**
+- Sigue **solo outgoing FKs**: únicamente dependencias directas
+- Ejemplo: al extraer `usuarios id=9999`, solo trae las tablas que necesita para insertarse
+- Ideal para: contexto estricto, reproducción de bugs específicos, datos mínimos
+
+```bash
+# Completo: puede traer usuarios adicionales vía incoming FKs
+./copyrowdeep copy
+
+# Minimal: solo trae los usuarios especificados y sus dependencias directas
+./copyrowdeep copy --minimal
 ```
 
 ### Ejemplo: Análisis (Plan)
