@@ -32,5 +32,6 @@ func Execute() error {
 func init() {
 	rootCmd.PersistentFlags().StringVarP(&configFile, "config", "c", "config.yml", "config file path")
 	rootCmd.AddCommand(copyCmd)
+	rootCmd.AddCommand(planCmd)
 	rootCmd.AddCommand(versionCmd)
 }

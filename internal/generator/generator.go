@@ -35,31 +35,85 @@ func (g *Generator) Generate(rows []*models.RowData) (string, error) {
 
 	sql.WriteString("BEGIN;\n\n")
 
-	// Sort rows by level (dependencies first)
-	sortedRows := make([]*models.RowData, len(rows))
-	copy(sortedRows, rows)
-	sort.Slice(sortedRows, func(i, j int) bool {
-		if sortedRows[i].Level != sortedRows[j].Level {
-			return sortedRows[i].Level > sortedRows[j].Level
-		}
-		// Secondary sort by table name for consistency
-		tableI := sortedRows[i].Schema + "." + sortedRows[i].Table
-		tableJ := sortedRows[j].Schema + "." + sortedRows[j].Table
-		return tableI < tableJ
-	})
-
-	// Group by table for better organization
+	// Group rows by table first
 	tableGroups := make(map[string][]*models.RowData)
-	var tableOrder []string
-	seenTables := make(map[string]bool)
-
-	for _, row := range sortedRows {
+	tableSet := make(map[string]bool)
+	for _, row := range rows {
 		tableKey := fmt.Sprintf("%s.%s", row.Schema, row.Table)
-		if !seenTables[tableKey] {
-			tableOrder = append(tableOrder, tableKey)
-			seenTables[tableKey] = true
-		}
 		tableGroups[tableKey] = append(tableGroups[tableKey], row)
+		tableSet[tableKey] = true
+	}
+
+	// Build FK dependency graph between tables
+	tableDeps := make(map[string]map[string]bool)
+	for tableKey := range tableSet {
+		tableDeps[tableKey] = make(map[string]bool)
+
+		// Get table info to find FK dependencies
+		parts := strings.Split(tableKey, ".")
+		if len(parts) != 2 {
+			continue
+		}
+		schema, table := parts[0], parts[1]
+
+		// Get outgoing FKs (this table depends on others)
+		fks, err := g.client.GetForeignKeys(schema, table)
+		if err != nil {
+			continue
+		}
+
+		for _, fk := range fks {
+			targetKey := fmt.Sprintf("%s.%s", fk.TargetSchema, fk.TargetTable)
+			// Only track dependencies to tables we're actually inserting
+			if tableSet[targetKey] && targetKey != tableKey {
+				tableDeps[tableKey][targetKey] = true
+			}
+		}
+	}
+
+	// Topological sort of tables
+	var tableOrder []string
+	visited := make(map[string]bool)
+	visiting := make(map[string]bool)
+
+	var visit func(string) bool
+	visit = func(table string) bool {
+		if visited[table] {
+			return true
+		}
+		if visiting[table] {
+			// Cycle detected, but we'll handle it with ON CONFLICT
+			return true
+		}
+
+		visiting[table] = true
+
+		// Visit dependencies first
+		for dep := range tableDeps[table] {
+			if !visit(dep) {
+				return false
+			}
+		}
+
+		visiting[table] = false
+		visited[table] = true
+		tableOrder = append(tableOrder, table)
+		return true
+	}
+
+	// Visit all tables
+	for table := range tableSet {
+		visit(table)
+	}
+
+	// Sort rows within each table by level (higher = more independent = insert first)
+	// Sort rows within each table by level (DESC - higher = more independent)
+	for _, tableKey := range tableOrder {
+		tableRows := tableGroups[tableKey]
+		sort.Slice(tableRows, func(i, j int) bool {
+			return tableRows[i].Level > tableRows[j].Level
+		})
+		tableGroups[tableKey] = tableRows
 	}
 
 	// Generate CREATE TABLE statements if requested
@@ -220,6 +274,18 @@ func (g *Generator) formatSQLValue(val interface{}, dataType string) string {
 			if str == "0001-01-01 00:00:00 +0000 UTC" {
 				return "NULL"
 			}
+
+			// For DATE fields (not timestamp), extract only the date part
+			if dataType == "date" && len(str) > 10 {
+				// Extract YYYY-MM-DD from "2025-12-18 00:00:00 +0000 +0000"
+				str = str[:10]
+			} else if strings.Contains(dataType, "timestamp") {
+				// For timestamps, clean up the format
+				// "2025-12-18 01:07:54.139828 +0000 +0000" -> "2025-12-18 01:07:54.139828+00"
+				str = strings.Replace(str, " +0000 +0000", "+00", 1)
+				str = strings.Replace(str, " +0000 UTC", "+00", 1)
+			}
+
 			return fmt.Sprintf("'%s'", str)
 		}
 

@@ -3,6 +3,7 @@ package extractor
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,11 +28,12 @@ type Extractor struct {
 	limits  models.LimitsConfig
 
 	// Progress tracking
-	progressChan chan models.Progress
-	progressMux  sync.Mutex
-	rowCount     int
-	tableCount   int
-	currentTable string
+	progressChan    chan models.Progress
+	progressMux     sync.Mutex
+	rowCount        int
+	tableCount      int
+	currentTable    string
+	processedTables map[string]bool // Track unique tables
 
 	// Deduplication
 	extracted    map[string]bool
@@ -53,11 +55,12 @@ func NewExtractorWithWorkers(client *database.Client, workers int) *Extractor {
 	}
 
 	return &Extractor{
-		client:       client,
-		workers:      workers,
-		progressChan: make(chan models.Progress, 100),
-		extracted:    make(map[string]bool),
-		limits:       make(models.LimitsConfig),
+		client:          client,
+		workers:         workers,
+		progressChan:    make(chan models.Progress, 100),
+		extracted:       make(map[string]bool),
+		processedTables: make(map[string]bool),
+		limits:          make(models.LimitsConfig),
 	}
 }
 
@@ -551,7 +554,12 @@ func (e *Extractor) formatValue(val interface{}) string {
 	case int, int32, int64, float32, float64:
 		return fmt.Sprintf("%v", v)
 	default:
-		return fmt.Sprintf("'%v'", v)
+		// For timestamps and other types, format and clean up
+		str := fmt.Sprintf("%v", v)
+		// Fix double timezone issue: "2024-12-31 23:59:59 +0000 +0000" -> "2024-12-31 23:59:59+00"
+		str = strings.Replace(str, " +0000 +0000", "+00", 1)
+		str = strings.Replace(str, " +0000 UTC", "+00", 1)
+		return fmt.Sprintf("'%s'", str)
 	}
 }
 
@@ -605,10 +613,14 @@ func (e *Extractor) updateProgress(table string) {
 	defer e.progressMux.Unlock()
 
 	e.rowCount++
-	if e.currentTable != table {
-		e.currentTable = table
+
+	// Track unique tables only
+	if !e.processedTables[table] {
+		e.processedTables[table] = true
 		e.tableCount++
 	}
+
+	e.currentTable = table
 
 	select {
 	case e.progressChan <- models.Progress{

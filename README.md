@@ -6,6 +6,9 @@ Una herramienta en Go para copiar filas de PostgreSQL de forma profunda, siguien
 
 - **Copia Profunda**: Sigue automáticamente todas las relaciones de claves foráneas
 - **Bidireccional**: Extrae tanto dependencias (FK hacia otras tablas) como dependientes (FK desde otras tablas)
+- **Dos Modos de Operación**:
+  - `plan`: Análisis detallado sin extracción (solo lectura)
+  - `copy`: Extracción completa con generación de SQL
 - **Concurrencia Optimizada**: Usa workers concurrentes con canales de Go para máximo rendimiento
 - **Configuración Flexible**: Control granular sobre cuántas filas extraer de cada tabla relacionada
 - **SQL Inteligente**: Genera INSERT statements con `ON CONFLICT DO NOTHING` para manejar duplicados
@@ -92,17 +95,96 @@ limits:
 
 ## 🚀 Uso
 
-### Comando Básico
+### Comandos Disponibles
+
+#### 1. Plan - Análisis sin Extracción
+
+Muestra un análisis detallado sin realizar la extracción:
 
 ```bash
-# Usar config.yml por defecto
-./copyrowdeep copy
+# Analizar qué tablas y datos serán extraídos
+./copyrowdeep plan
 
-# Especificar archivo de configuración
-./copyrowdeep copy --config mi-config.yml
+# Con archivo de configuración específico
+./copyrowdeep plan --config mi-config.yml
+
+# Usando make
+make plan
 ```
 
-### Ejemplo de Flujo
+Ideal para:
+- Validar la configuración antes de extraer
+- Ver qué tablas serán afectadas
+- Verificar los límites y dependencias
+- Operación **solo lectura**, no extrae datos
+
+#### 2. Copy - Extracción con Confirmación
+
+Ejecuta la extracción profunda de datos:
+
+```bash
+# Modo estándar: muestra plan y pide confirmación
+./copyrowdeep copy
+
+# Con archivo de configuración específico
+./copyrowdeep copy --config mi-config.yml
+
+# Modo directo: omite mostrar el plan
+./copyrowdeep copy --skip-plan
+
+# Modo verbose: muestra información detallada
+./copyrowdeep copy -v
+```
+
+**Variantes make:**
+
+```bash
+make run    # Extracción rápida (omite plan, pide confirmación)
+make v      # Modo verbose (muestra plan + detalles de timing)
+```
+
+### Ejemplo: Análisis (Plan)
+
+```bash
+$ ./copyrowdeep plan
+
+🔌 Connecting to database...
+✅ Connected successfully!
+
+📊 Analyzing extraction plan...
+✓ Analysis complete: found 8 tables
+
+╔════════════════════════════════════════════════════════════╗
+║              EXTRACTION PLAN ANALYSIS                      ║
+╠════════════════════════════════════════════════════════════╣
+║ Target Table:      public.users                            ║
+║ Where Clause:      id = 123                                ║
+║ Schema:            public                                  ║
+╠════════════════════════════════════════════════════════════╣
+║ Output File:       output.sql                              ║
+║ Workers:           10                                      ║
+║ Max Rows Limit:    0 (unlimited)                           ║
+║ Timeout:           300s                                    ║
+╠════════════════════════════════════════════════════════════╣
+║ Tables to Process: 8                                       ║
+╠════════════════════════════════════════════════════════════╣
+║ Table                    Level    Limit                    ║
+║ ------------------------ -------- ----------------------- ║
+║ public.categories        0        1 row (default)         ║
+║ public.products          1        1 row (default)         ║
+║ public.users             2        1 row (target)          ║
+║ public.profiles          3        1 row (default)         ║
+║ public.addresses         3        1 row (default)         ║
+║ public.orders            3        5 rows (custom limit)   ║
+║ public.order_items       4        ALL ROWS (unlimited)    ║
+║ public.payments          4        1 row (default)         ║
+╠════════════════════════════════════════════════════════════╣
+║ ℹ️  Level: Dependency depth (0 = most independent)        ║
+║ ℹ️  This is a READ-ONLY analysis - no data extracted      ║
+╚════════════════════════════════════════════════════════════╝
+```
+
+### Ejemplo: Extracción (Copy)
 
 ```bash
 $ ./copyrowdeep copy
@@ -111,7 +193,6 @@ $ ./copyrowdeep copy
 ✅ Connected successfully!
 
 📊 Analyzing extraction plan...
-   (checking actual data to count tables...)
 ✓ Analysis complete: found 8 tables
 
 ╔════════════════════════════════════════════════════════════╗
@@ -119,18 +200,13 @@ $ ./copyrowdeep copy
 ╠════════════════════════════════════════════════════════════╣
 ║ Target Table:      public.users                            ║
 ║ Tables to process: 8                                       ║
-║ Estimated queries: 15                                      ║
 ║ Dependency levels: 3                                       ║
 ╠════════════════════════════════════════════════════════════╣
 ║ Tables involved:                                           ║
-║   • public.users                                           ║
-║   • public.profiles                                        ║
-║   • public.orders                                          ║
-║   • public.order_items                                     ║
-║   • public.products                                        ║
-║   • public.categories                                      ║
-║   • public.addresses                                       ║
-║   • public.payments                                        ║
+║   • public.users           • public.profiles               ║
+║   • public.orders          • public.order_items            ║
+║   • public.products        • public.categories             ║
+║   • public.addresses       • public.payments               ║
 ╠════════════════════════════════════════════════════════════╣
 ║ ⚠️  This will perform READ-ONLY operations on the source DB║
 ║ ℹ️  No data will be modified in the database              ║
@@ -411,6 +487,101 @@ performance:
 - `github.com/lib/pq` - Driver PostgreSQL
 - `github.com/spf13/cobra` - Framework CLI
 - `gopkg.in/yaml.v3` - Parser YAML
+
+## 🏗️ Arquitectura Técnica
+
+### Estructura del Proyecto
+
+```
+copyrowdeep/
+├── cmd/                       # Comandos CLI (Cobra)
+│   ├── root.go               # Comando raíz
+│   ├── copy.go               # Comando de extracción
+│   ├── plan.go               # Comando de análisis
+│   └── version.go            # Información de versión
+├── internal/
+│   ├── models/               # Estructuras de datos
+│   │   └── models.go        # Config, TableInfo, RowData
+│   ├── database/             # Capa de acceso a datos
+│   │   └── client.go        # Cliente PostgreSQL con pool y caché
+│   ├── extractor/            # Lógica de extracción
+│   │   └── extractor.go     # Extractor concurrente con workers
+│   └── generator/            # Generación de SQL
+│       └── generator.go     # Generador de INSERT statements
+├── config.yml                # Configuración (gitignored)
+├── config.example.yml        # Template de configuración
+├── Makefile                  # Comandos de build
+└── README.md                 # Este archivo
+```
+
+### Componentes Principales
+
+#### 1. Database Client (`internal/database`)
+- **Pool de conexiones** con límites configurables
+- **Caché de metadata** thread-safe con RWMutex
+- Queries optimizadas para FK y estructura de tablas
+- Soporte para schemas calificados
+
+#### 2. Extractor (`internal/extractor`)
+- **Worker pool pattern** con N workers concurrentes
+- **Canales buffered** para comunicación eficiente
+- **Deduplicación** de filas con map thread-safe
+- **Traversal bidireccional** de FKs (outgoing + incoming)
+- **Progress tracking** en tiempo real
+- **Límites configurables** por tabla
+
+#### 3. Generator (`internal/generator`)
+- **Ordenamiento topológico** de tablas basado en FKs
+- Generación de `INSERT ... ON CONFLICT DO NOTHING`
+- Formateo correcto de tipos PostgreSQL (timestamp, date, json, arrays)
+- Agrupación por tabla para legibilidad
+- Soporte para actualización de secuencias
+
+#### 4. CLI (`cmd`)
+- Framework **Cobra** para comandos
+- Modo verbose con logging detallado
+- Confirmación interactiva antes de extraer
+- Estadísticas de performance
+- Códigos de salida apropiados
+
+### Flujo de Extracción
+
+1. **Análisis de Plan**:
+   - Construye grafo de dependencias FK
+   - Calcula niveles de profundidad
+   - Estima tablas y queries
+
+2. **Extracción Concurrente**:
+   - Inicia N workers
+   - Queue de trabajo con workItems
+   - Extrae fila inicial → descubre FKs → encola dependencias
+   - Actualiza progreso continuamente
+   - Deduplicación automática
+
+3. **Generación de SQL**:
+   - Agrupa filas por tabla
+   - Ordena tablas topológicamente (dependencias primero)
+   - Ordena filas dentro de tabla por nivel
+   - Genera INSERTs con manejo de conflictos
+
+### Algoritmo de Ordenamiento
+
+El generador usa **ordenamiento topológico** para garantizar que:
+- Las tablas sin dependencias se insertan primero
+- Las tablas con FKs se insertan después de sus referencias
+- Las auto-referencias (self-FK) se manejan ordenando por nivel dentro de la tabla
+- Los ciclos FK se resuelven con `ON CONFLICT DO NOTHING`
+
+**Ejemplo:**
+```
+departamentos (sin FKs)
+  ↓
+empleados (FK → departamentos, self-FK)
+  ↓
+proyectos (sin FKs)
+  ↓
+asignaciones (FK → empleados, proyectos)
+```
 
 ## 🤝 Contribuir
 

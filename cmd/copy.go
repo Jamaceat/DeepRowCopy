@@ -17,6 +17,7 @@ import (
 
 var (
 	verboseMode bool
+	skipPlan    bool
 )
 
 var copyCmd = &cobra.Command{
@@ -30,6 +31,7 @@ and generate a SQL file with INSERT statements.`,
 func init() {
 	copyCmd.Flags().BoolVar(&useWebUI, "web", false, "use web UI mode")
 	copyCmd.Flags().BoolVarP(&verboseMode, "verbose", "v", false, "enable verbose logging")
+	copyCmd.Flags().BoolVar(&skipPlan, "skip-plan", false, "skip the analysis and confirmation step")
 }
 
 // logVerbose prints message only if verbose mode is enabled
@@ -102,57 +104,65 @@ func runCopy(cmd *cobra.Command, args []string) error {
 		client.EnableCache(true)
 	}
 
-	// STEP 1: Analyze what will be extracted
-	fmt.Println("📊 Analyzing extraction plan...")
-	fmt.Println("   (checking actual data to count tables...)")
-	analysisStart := time.Now()
-	logVerbose("Starting dependency analysis...")
+	// STEP 1: Analyze what will be extracted (unless skip-plan is set)
+	var plan *models.ExtractionPlan
+	var analysisTime time.Duration
 
-	plan, err := ext.AnalyzeExtractionPlan(
-		config.Target.Schema,
-		config.Target.Table,
-		config.Target.WhereClause,
-	)
-	if err != nil {
-		return fmt.Errorf("failed to analyze plan: %w", err)
-	}
+	if !skipPlan {
+		fmt.Println("📊 Analyzing extraction plan...")
+		fmt.Println("   (checking actual data to count tables...)")
+		analysisStart := time.Now()
+		logVerbose("Starting dependency analysis...")
 
-	analysisTime := time.Since(analysisStart)
-	fmt.Printf("✓ Analysis complete: found %d tables\n", len(plan.EstimatedTables))
-	logVerbose("Analysis completed in %v", analysisTime)
-
-	// Show extraction plan
-	fmt.Println()
-	fmt.Println("╔════════════════════════════════════════════════════════════╗")
-	fmt.Println("║              EXTRACTION PLAN SUMMARY                       ║")
-	fmt.Println("╠════════════════════════════════════════════════════════════╣")
-	fmt.Printf("║ Target Table:      %s.%-32s ║\n", plan.TargetTable.Schema, plan.TargetTable.Table)
-	fmt.Printf("║ Tables to process: %-39d ║\n", len(plan.EstimatedTables))
-	fmt.Printf("║ Estimated queries: %-39d ║\n", plan.EstimatedQueries)
-	fmt.Printf("║ Dependency levels: %-39d ║\n", plan.DependencyLevels)
-	fmt.Println("╠════════════════════════════════════════════════════════════╣")
-	fmt.Println("║ Tables involved:                                           ║")
-	for i, table := range plan.EstimatedTables {
-		if i >= 10 {
-			fmt.Printf("║   ... and %d more tables                                    ║\n", len(plan.EstimatedTables)-10)
-			break
+		var err error
+		plan, err = ext.AnalyzeExtractionPlan(
+			config.Target.Schema,
+			config.Target.Table,
+			config.Target.WhereClause,
+		)
+		if err != nil {
+			return fmt.Errorf("failed to analyze plan: %w", err)
 		}
-		fmt.Printf("║   • %-54s ║\n", table)
-	}
-	fmt.Println("╠════════════════════════════════════════════════════════════╣")
-	fmt.Println("║ ⚠️  This will perform READ-ONLY operations on the source DB║")
-	fmt.Println("║ ℹ️  No data will be modified in the database              ║")
-	fmt.Println("╚════════════════════════════════════════════════════════════╝")
-	fmt.Println()
 
-	// STEP 2: Ask for confirmation
-	fmt.Print("Do you want to proceed with the extraction? (yes/no): ")
-	var response string
-	fmt.Scanln(&response)
+		analysisTime = time.Since(analysisStart)
+		fmt.Printf("✓ Analysis complete: found %d tables\n", len(plan.EstimatedTables))
+		logVerbose("Analysis completed in %v", analysisTime)
 
-	if response != "yes" && response != "y" && response != "Y" && response != "YES" {
-		fmt.Println("❌ Extraction cancelled by user")
-		return nil
+		// Show extraction plan
+		fmt.Println()
+		fmt.Println("╔════════════════════════════════════════════════════════════╗")
+		fmt.Println("║              EXTRACTION PLAN SUMMARY                       ║")
+		fmt.Println("╠════════════════════════════════════════════════════════════╣")
+		fmt.Printf("║ Target Table:      %s.%-32s ║\n", plan.TargetTable.Schema, plan.TargetTable.Table)
+		fmt.Printf("║ Tables to process: %-39d ║\n", len(plan.EstimatedTables))
+		fmt.Printf("║ Estimated queries: %-39d ║\n", plan.EstimatedQueries)
+		fmt.Printf("║ Dependency levels: %-39d ║\n", plan.DependencyLevels)
+		fmt.Println("╠════════════════════════════════════════════════════════════╣")
+		fmt.Println("║ Tables involved:                                           ║")
+		for i, table := range plan.EstimatedTables {
+			if i >= 10 {
+				fmt.Printf("║   ... and %d more tables                                    ║\n", len(plan.EstimatedTables)-10)
+				break
+			}
+			fmt.Printf("║   • %-54s ║\n", table)
+		}
+		fmt.Println("╠════════════════════════════════════════════════════════════╣")
+		fmt.Println("║ ⚠️  This will perform READ-ONLY operations on the source DB║")
+		fmt.Println("║ ℹ️  No data will be modified in the database              ║")
+		fmt.Println("╚════════════════════════════════════════════════════════════╝")
+		fmt.Println()
+
+		// STEP 2: Ask for confirmation
+		fmt.Print("Do you want to proceed with the extraction? (yes/no): ")
+		var response string
+		fmt.Scanln(&response)
+
+		if response != "yes" && response != "y" && response != "Y" && response != "YES" {
+			fmt.Println("❌ Extraction cancelled by user")
+			return nil
+		}
+	} else {
+		logVerbose("Skipping plan analysis (--skip-plan flag set)")
 	}
 
 	fmt.Println()
@@ -175,7 +185,10 @@ func runCopy(cmd *cobra.Command, args []string) error {
 		lastUpdate := ""
 		rowCount := 0
 		tableCount := 0
-		estimatedTables := len(plan.EstimatedTables)
+		estimatedTables := 0
+		if plan != nil {
+			estimatedTables = len(plan.EstimatedTables)
+		}
 
 		for progress := range progressChan {
 			rowCount = progress.RowsExtracted
@@ -198,13 +211,24 @@ func runCopy(cmd *cobra.Command, args []string) error {
 				}
 			}
 
-			update := fmt.Sprintf("\r📦 [%s] %3d%% | %d rows | %d/%d tables | %s     ",
-				bar,
-				percentage,
-				rowCount,
-				tableCount,
-				estimatedTables,
-				progress.CurrentTable)
+			// Format tables display based on whether we have estimates
+			var update string
+			if estimatedTables > 0 {
+				update = fmt.Sprintf("\r📦 [%s] %3d%% | %d rows | %d/%d tables | %s     ",
+					bar,
+					percentage,
+					rowCount,
+					tableCount,
+					estimatedTables,
+					progress.CurrentTable)
+			} else {
+				// No estimate available (skip-plan mode)
+				update = fmt.Sprintf("\r📦 [%s] | %d rows | %d tables | %s     ",
+					bar,
+					rowCount,
+					tableCount,
+					progress.CurrentTable)
+			}
 
 			if update != lastUpdate {
 				fmt.Print(update)
@@ -283,12 +307,16 @@ func runCopy(cmd *cobra.Command, args []string) error {
 	fmt.Println("╠════════════════════════════════════════════════════════════╣")
 	fmt.Printf("║ SQL file: %-48s ║\n", config.Output.FilePath)
 	fmt.Printf("║ Rows extracted: %-42d ║\n", len(rows))
-	fmt.Printf("║ Tables involved: %-41d ║\n", len(plan.EstimatedTables))
+	if plan != nil {
+		fmt.Printf("║ Tables involved: %-41d ║\n", len(plan.EstimatedTables))
+	}
 	fmt.Printf("║ Total time: %-45s ║\n", totalTime.Round(time.Millisecond))
 	fmt.Println("╠════════════════════════════════════════════════════════════╣")
 	if verboseMode {
 		fmt.Println("║ ⏱️  Performance Breakdown:                                ║")
-		fmt.Printf("║   Analysis:   %-44s ║\n", analysisTime.Round(time.Millisecond))
+		if !skipPlan {
+			fmt.Printf("║   Analysis:   %-44s ║\n", analysisTime.Round(time.Millisecond))
+		}
 		fmt.Printf("║   Extraction: %-44s ║\n", extractionTime.Round(time.Millisecond))
 		fmt.Printf("║   Generation: %-44s ║\n", generationTime.Round(time.Millisecond))
 		fmt.Println("╠════════════════════════════════════════════════════════════╣")

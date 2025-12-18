@@ -12,18 +12,23 @@ build:
 	go build -o $(BINARY_NAME) -ldflags="-X 'main.Version=$(VERSION)'" main.go
 	@echo "✅ Build complete: ./$(BINARY_NAME)"
 
-# Run
+# Run (without plan)
 run:
-	@echo "🚀 Running $(BINARY_NAME)..."
-	go run main.go copy
+	@echo "🚀 Running $(BINARY_NAME) (direct extraction)..."
+	go run main.go copy --skip-plan
 
-# Run with verbose mode
+# Run with verbose mode (with plan)
 run-verbose:
-	@echo "🚀 Running $(BINARY_NAME) (verbose mode)..."
+	@echo "🚀 Running $(BINARY_NAME) (verbose mode with plan)..."
 	go run main.go copy -v
 
 # Alias for verbose
 v: run-verbose
+
+# Show only the extraction plan
+plan:
+	@echo "📊 Showing extraction plan..."
+	go run main.go plan
 
 # Clean
 clean:
