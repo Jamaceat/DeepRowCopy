@@ -4,3 +4,4 @@ output.sql
 config.yml
 *.log
 *.sql
+config*.yml

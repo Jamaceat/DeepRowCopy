@@ -469,11 +469,16 @@ func (e *Extractor) processWork(ctx context.Context, work workItem, workChan cha
 
 		// Process referencing tables (tables that point to this one)
 		for _, fk := range refFks {
-			// Get limit for referencing table
+			// For incoming FKs, get limit but use 999999 (unlimited) unless explicitly set to 0
 			refLimit := e.getTableLimit(fk.SourceSchema, fk.SourceTable)
 			if refLimit == 0 {
 				e.log("    Skipping %s.%s (limit=0)", fk.SourceSchema, fk.SourceTable)
 				continue
+			}
+			// For incoming FKs, if limit is 1 (default), treat as unlimited
+			// User should explicitly set a limit if they want to restrict incoming references
+			if refLimit == 1 {
+				refLimit = 999999 // Effectively unlimited
 			}
 
 			refTableInfo, err := e.client.GetTableInfo(fk.SourceSchema, fk.SourceTable)
